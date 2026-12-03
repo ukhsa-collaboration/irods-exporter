@@ -27,18 +27,24 @@ try:
 except ImportError:
     psycopg2 = None
 
+PRC_IMPORT_ERROR = None
+_IRODSMessageBase = None
 try:
-    from irods.column import Count
     from irods.message import iRODSMessage
-    from irods.models import Zone
+    from irods.models import Resource
     from irods.session import iRODSSession
-except ImportError:
+
+    try:
+        from irods.message import Message as _IRODSMessageBase
+    except ImportError:
+        _IRODSMessageBase = None
+except ImportError as exc:
+    PRC_IMPORT_ERROR = exc
     iRODSSession = None
     iRODSMessage = None
-    Count = None
-    Zone = None
+    Resource = None
 
-EXPORTER_VERSION = "0.3.0"
+EXPORTER_VERSION = "0.3.1"
 EXPORTER_APP_NAME = "irods-prometheus-exporter"
 
 # iRODS protocol API numbers
@@ -431,6 +437,21 @@ class iRODSDelayQueueCollector:
 # python-irodsclient Collector (Server Info, ips Processes, Benchmarks)
 # ---------------------------------------------------------------------------
 
+def _wrap_raw_xml(xml_bytes):
+    """Wrap raw XML bytes as an iRODS Message subclass when supported by PRC."""
+    if _IRODSMessageBase is None:
+        return xml_bytes
+
+    class _RawXMLMessage(_IRODSMessageBase):
+        def __init__(self, payload):
+            self._payload = payload
+
+        def pack(self):
+            return self._payload
+
+    return _RawXMLMessage(xml_bytes)
+
+
 def _xml_text(root, tag, default=""):
     elem = root.find(tag)
     if elem is None or elem.text is None:
@@ -480,7 +501,11 @@ def fetch_proc_stat(session, addr="", zone="", all_servers=False):
     ).encode("utf-8")
 
     with session.pool.get_connection() as conn:
-        req = iRODSMessage("RODS_API_REQ", msg=payload, int_info=PROC_STAT_AN)
+        req = iRODSMessage(
+            "RODS_API_REQ",
+            msg=_wrap_raw_xml(payload),
+            int_info=PROC_STAT_AN,
+        )
         conn.send(req)
         resp = conn.recv()
 
@@ -647,7 +672,7 @@ class iRODSPRCCollector:
 
                 avg_duration = sum(durations) / len(durations) if durations else 0.0
 
-                # 3. Latency benchmarks (ils -d and iquest "SELECT count(ZONE_NAME)")
+                # 3. Latency benchmarks (ils -d and GenQuery count equivalent to iquest)
                 benchmarks = {}
 
                 coll_path = self.benchmark_collection or f"/{session.zone}/home/{session.username}"
@@ -656,7 +681,7 @@ class iRODSPRCCollector:
                 benchmarks["ils_d"] = time.perf_counter() - t0
 
                 t1 = time.perf_counter()
-                session.query(Count(Zone.name)).one()
+                list(session.query().count(Resource.name))
                 benchmarks["iquest"] = time.perf_counter() - t1
 
             with self._lock:
@@ -1075,7 +1100,8 @@ def main():
             )
         elif iRODSSession is None:
             raise SystemExit(
-                "Error: python-irodsclient is required unless --disable-prc is specified."
+                f"Error: python-irodsclient import failed ({PRC_IMPORT_ERROR}). "
+                "Install python-irodsclient or pass --disable-prc."
             )
         else:
             prc_collector = iRODSPRCCollector(
