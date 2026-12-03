@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Combined Prometheus exporter for iRODS (ICAT catalog metrics + TCP heartbeat)."""
+"""Combined Prometheus exporter for iRODS:
+- ICAT catalog storage & user metrics (PostgreSQL)
+- Delayed rules queue metrics incl. priority, stale & repeating rules (PostgreSQL)
+- Native iRODS TCP HEARTBEAT liveness probe
+- Live server info, ips client processes, and ils/iquest benchmarks (python-irodsclient)
+"""
 
 import argparse
+import hashlib
 import logging
 import os
 import signal
 import socket
 import threading
+import time
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 
 import prometheus_client
 from prometheus_client import Gauge, Summary, start_http_server
@@ -18,20 +27,53 @@ try:
 except ImportError:
     psycopg2 = None
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-logger = logging.getLogger("irods_exporter")
+try:
+    from irods.column import Count
+    from irods.message import iRODSMessage
+    from irods.models import Zone
+    from irods.session import iRODSSession
+except ImportError:
+    iRODSSession = None
+    iRODSMessage = None
+    Count = None
+    Zone = None
+
+EXPORTER_VERSION = "0.3.0"
+EXPORTER_APP_NAME = "irods-prometheus-exporter"
+
+# iRODS protocol API numbers
+PROC_STAT_AN = 690
+GET_MISC_SVR_INFO_AN = 700
 
 HEARTBEAT_REQUEST = (
     b"\x00\x00\x00\x33<MsgHeader_PI><type>HEARTBEAT</type></MsgHeader_PI>"
 )
 HEARTBEAT_RESPONSE = b"HEARTBEAT"
 
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("irods_exporter")
+
+
+def env_bool(name, default=False):
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def anonymize_user(username, enabled=True):
+    if not username:
+        return "unknown"
+    if not enabled:
+        return username
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:8].upper()
+
 
 # ---------------------------------------------------------------------------
-# ICAT Database Queries (from exporter.py)
+# ICAT Database Queries (Storage & Users)
 # ---------------------------------------------------------------------------
 
 def user_type(type_name):
@@ -141,11 +183,9 @@ def query_resources(cursor):
             "count": 0.0,
         }
 
-    # Build hierarchy path strings
     for resc in resc_dict.values():
         resc["path"] = resc_path(resc, resc_dict)
 
-    # Query resource data size and count
     stmt = """
     SELECT resc_id,
            COUNT(data_id) AS count,
@@ -162,7 +202,6 @@ def query_resources(cursor):
         count = float(row["count"] or 0)
         size = float(row["sum"] or 0)
 
-        # Propagate count and size up the resource hierarchy
         visited = set()
         while rid and rid in resc_dict and rid not in visited:
             visited.add(rid)
@@ -174,7 +213,7 @@ def query_resources(cursor):
 
 
 class iRODSICATCollector:
-    """Thread-safe custom Prometheus collector backed by periodic ICAT queries."""
+    """Thread-safe collector for heavy periodic ICAT storage & user queries."""
 
     def __init__(self, db_params):
         self.db_params = db_params
@@ -185,15 +224,15 @@ class iRODSICATCollector:
 
         self.query_time = Summary(
             "icat_query",
-            "Time spent gathering metrics from ICAT",
+            "Time spent gathering storage and user metrics from ICAT",
         )
         self.scrape_success = Gauge(
             "icat_scrape_success",
-            "Whether the last ICAT refresh succeeded (1) or failed (0)",
+            "Whether the last ICAT storage/user refresh succeeded (1) or failed (0)",
         )
 
     def refresh(self):
-        logger.debug("Starting ICAT refresh")
+        logger.debug("Starting ICAT storage/user refresh")
         conn = None
         try:
             with self.query_time.time():
@@ -223,7 +262,6 @@ class iRODSICATCollector:
                 conn.close()
 
     def describe(self):
-        # Return empty list so registration does not trigger an empty collect()
         return []
 
     def collect(self):
@@ -243,7 +281,7 @@ class iRODSICATCollector:
         )
         us = GaugeMetricFamily(
             "irods_user_data_size",
-            "iRODS per user Data objects size",
+            "iRODS per user Data objects size in bytes",
             labels=user_labels,
         )
         for key, (count, size) in user_data_size.items():
@@ -271,7 +309,7 @@ class iRODSICATCollector:
         )
         rs = GaugeMetricFamily(
             "irods_resource_data_size",
-            "iRODS per resource Data objects size",
+            "iRODS per resource Data objects size in bytes",
             labels=resc_labels,
         )
         for resc in rescs.values():
@@ -284,7 +322,465 @@ class iRODSICATCollector:
 
 
 # ---------------------------------------------------------------------------
-# iRODS TCP Heartbeat Probe (from exporter (1).py)
+# Fast ICAT Delay Queue Collector (r_rule_exec)
+# ---------------------------------------------------------------------------
+
+def query_delay_queue(cursor):
+    stmt = """
+    SELECT COALESCE(NULLIF(TRIM(CAST(priority AS TEXT)), ''), 'default') AS priority,
+           COUNT(*) AS total_rules,
+           COUNT(*) FILTER (
+               WHERE TRIM(rule_exe_time) ~ '^[0-9]+$'
+                 AND CAST(TRIM(rule_exe_time) AS BIGINT) < EXTRACT(EPOCH FROM NOW())
+           ) AS stale_rules,
+           COUNT(*) FILTER (
+               WHERE COALESCE(TRIM(rule_exe_frequency), '') <> ''
+           ) AS repeating_rules
+    FROM r_rule_exec
+    GROUP BY 1
+    """
+    cursor.execute(stmt)
+    return [
+        {
+            "priority": str(row["priority"]),
+            "total": float(row["total_rules"] or 0),
+            "stale": float(row["stale_rules"] or 0),
+            "repeating": float(row["repeating_rules"] or 0),
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+class iRODSDelayQueueCollector:
+    """Fast PostgreSQL collector for r_rule_exec (priority, stale, and repeating rules)."""
+
+    def __init__(self, db_params):
+        self.db_params = db_params
+        self._lock = threading.Lock()
+        self.rows = []
+        self.has_data = False
+
+        self.scrape_success = Gauge(
+            "irods_delay_queue_scrape_success",
+            "Whether the last r_rule_exec query succeeded (1) or failed (0)",
+        )
+
+    def refresh(self):
+        conn = None
+        try:
+            conn = psycopg2.connect(**self.db_params)
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
+                incoming = query_delay_queue(cursor)
+
+            with self._lock:
+                self.rows = incoming
+                self.has_data = True
+
+            self.scrape_success.set(1)
+        except Exception:
+            self.scrape_success.set(0)
+            logger.exception("Delay queue refresh failed; serving last cached metrics")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def describe(self):
+        return []
+
+    def collect(self):
+        with self._lock:
+            if not self.has_data:
+                return
+            rows = list(self.rows)
+
+        total_g = GaugeMetricFamily(
+            "irods_delay_queue_rules",
+            "Number of rules currently in the iRODS delay queue by priority",
+            labels=["priority"],
+        )
+        stale_g = GaugeMetricFamily(
+            "irods_delay_queue_stale_rules",
+            "Number of overdue delayed rules whose execution time is in the past",
+            labels=["priority"],
+        )
+        repeat_g = GaugeMetricFamily(
+            "irods_delay_queue_repeating_rules",
+            "Number of repeating rules in the iRODS delay queue by priority",
+            labels=["priority"],
+        )
+
+        if not rows:
+            # Emit explicit 0 so Grafana stat panels show 0 instead of "No data"
+            total_g.add_metric(["none"], 0.0)
+            stale_g.add_metric(["none"], 0.0)
+            repeat_g.add_metric(["none"], 0.0)
+        else:
+            for row in rows:
+                p = row["priority"]
+                total_g.add_metric([p], row["total"])
+                stale_g.add_metric([p], row["stale"])
+                repeat_g.add_metric([p], row["repeating"])
+
+        yield total_g
+        yield stale_g
+        yield repeat_g
+
+
+# ---------------------------------------------------------------------------
+# python-irodsclient Collector (Server Info, ips Processes, Benchmarks)
+# ---------------------------------------------------------------------------
+
+def _xml_text(root, tag, default=""):
+    elem = root.find(tag)
+    if elem is None or elem.text is None:
+        return default
+    return elem.text.strip()
+
+
+def fetch_misc_svr_info(session):
+    """Call GET_MISC_SVR_INFO_AN (700) equivalent to `imiscsvrinfo`."""
+    with session.pool.get_connection() as conn:
+        req = iRODSMessage("RODS_API_REQ", int_info=GET_MISC_SVR_INFO_AN)
+        conn.send(req)
+        resp = conn.recv()
+
+    raw = resp.msg
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    root = ET.fromstring(raw)
+
+    boot_str = _xml_text(root, "serverBootTime", "0")
+    try:
+        boot_time = float(int(boot_str))
+    except ValueError:
+        boot_time = 0.0
+
+    return {
+        "zone": _xml_text(root, "rodsZone", session.zone or ""),
+        "version": _xml_text(root, "relVersion", "unknown"),
+        "api_version": _xml_text(root, "apiVersion", "unknown"),
+        "boot_time": boot_time,
+    }
+
+
+def fetch_proc_stat(session, addr="", zone="", all_servers=False):
+    """Call PROC_STAT_AN (690) equivalent to `ips`."""
+    if all_servers:
+        kvp_xml = "<KeyValPair_PI><ssLen>1</ssLen><keyWord>all</keyWord><svalue></svalue></KeyValPair_PI>"
+    else:
+        kvp_xml = "<KeyValPair_PI><ssLen>0</ssLen></KeyValPair_PI>"
+
+    payload = (
+        "<ProcStatInp_PI>"
+        f"<addr>{xml_escape(addr)}</addr>"
+        f"<rodsZone>{xml_escape(zone)}</rodsZone>"
+        f"{kvp_xml}"
+        "</ProcStatInp_PI>"
+    ).encode("utf-8")
+
+    with session.pool.get_connection() as conn:
+        req = iRODSMessage("RODS_API_REQ", msg=payload, int_info=PROC_STAT_AN)
+        conn.send(req)
+        resp = conn.recv()
+
+    raw = resp.msg
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    root = ET.fromstring(raw)
+
+    row_cnt = int(_xml_text(root, "rowCnt", "0") or "0")
+    if row_cnt == 0:
+        return []
+
+    sql_results = root.findall("SqlResult_PI")
+    if len(sql_results) < 9:
+        logger.warning("Unexpected PROC_STAT_AN column count: %d", len(sql_results))
+        return []
+
+    # Fixed iRODS ProcStat column order (procStat.h):
+    # 0:PID, 1:STARTTIME, 2:CLIENT_NAME, 3:CLIENT_ZONE, 4:PROXY_NAME,
+    # 5:PROXY_ZONE, 6:REMOTE_ADDR, 7:PROG_NAME, 8:SERVER_ADDR
+    cols = []
+    for sr in sql_results[:9]:
+        vals = [(v.text or "").strip() for v in sr.findall("value")]
+        cols.append(vals)
+
+    processes = []
+    for i in range(row_cnt):
+        def col(idx):
+            return cols[idx][i] if i < len(cols[idx]) else ""
+
+        pid = col(0)
+        start_raw = col(1)
+        client_name = col(2)
+        client_zone = col(3)
+        remote_addr = col(6)
+        # Strip trailing semicolon seen on iRODS 5.0 non-iCommand clients
+        prog_name = col(7).rstrip(";").strip() or "unknown"
+        server_addr = col(8)
+
+        # Skip server separator rows emitted by rsProcStat
+        if not pid or pid == "0":
+            continue
+
+        try:
+            start_time = float(int(start_raw)) if start_raw else 0.0
+        except ValueError:
+            start_time = 0.0
+
+        processes.append(
+            {
+                "pid": pid,
+                "start_time": start_time,
+                "client_name": client_name,
+                "client_zone": client_zone,
+                "remote_addr": remote_addr,
+                "prog_name": prog_name,
+                "server_addr": server_addr,
+            }
+        )
+
+    return processes
+
+
+class iRODSPRCCollector:
+    """Collector using python-irodsclient for server info, ips processes, and benchmarks."""
+
+    def __init__(
+        self,
+        host="localhost",
+        port=1247,
+        user=None,
+        password=None,
+        zone=None,
+        env_file=None,
+        timeout=15.0,
+        benchmark_collection=None,
+        anonymize_users=True,
+        ips_all=False,
+        include_self=False,
+    ):
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.zone = zone
+        self.env_file = env_file
+        self.timeout = timeout
+        self.benchmark_collection = benchmark_collection
+        self.anonymize_users = anonymize_users
+        self.ips_all = ips_all
+        self.include_self = include_self
+
+        self._lock = threading.Lock()
+        self.has_data = False
+        self.server_info = None
+        self.procs_by_type = {}
+        self.procs_by_user = {}
+        self.total_connections = 0.0
+        self.active_users = 0.0
+        self.distinct_origins = 0.0
+        self.avg_duration_seconds = 0.0
+        self.benchmarks = {}
+
+        self.scrape_success = Gauge(
+            "irods_prc_scrape_success",
+            "Whether the last python-irodsclient refresh succeeded (1) or failed (0)",
+        )
+
+    def _open_session(self):
+        if self.env_file:
+            sess = iRODSSession(
+                irods_env_file=self.env_file,
+                application_name=EXPORTER_APP_NAME,
+            )
+        else:
+            sess = iRODSSession(
+                host=self.host,
+                port=self.port,
+                user=self.user,
+                password=self.password,
+                zone=self.zone,
+                application_name=EXPORTER_APP_NAME,
+            )
+        sess.connection_timeout = self.timeout
+        return sess
+
+    def refresh(self):
+        logger.debug("Starting python-irodsclient refresh")
+        try:
+            with self._open_session() as session:
+                # 1. Basic server info (imiscsvrinfo)
+                svr_info = fetch_misc_svr_info(session)
+                svr_info["host"] = session.host or self.host
+
+                # 2. Active client processes (ips)
+                now = time.time()
+                raw_procs = fetch_proc_stat(session, all_servers=self.ips_all)
+
+                procs_by_type = {}
+                procs_by_user = {}
+                origins = set()
+                durations = []
+                total_conns = 0
+
+                for p in raw_procs:
+                    if not self.include_self and p["prog_name"] == EXPORTER_APP_NAME:
+                        continue
+
+                    total_conns += 1
+                    ctype = p["prog_name"]
+                    procs_by_type[ctype] = procs_by_type.get(ctype, 0.0) + 1.0
+
+                    if p["client_name"]:
+                        u_label = anonymize_user(p["client_name"], self.anonymize_users)
+                        procs_by_user[u_label] = procs_by_user.get(u_label, 0.0) + 1.0
+
+                    if p["remote_addr"]:
+                        origins.add(p["remote_addr"])
+
+                    if p["start_time"] > 0 and now >= p["start_time"]:
+                        durations.append(now - p["start_time"])
+
+                avg_duration = sum(durations) / len(durations) if durations else 0.0
+
+                # 3. Latency benchmarks (ils -d and iquest "SELECT count(ZONE_NAME)")
+                benchmarks = {}
+
+                coll_path = self.benchmark_collection or f"/{session.zone}/home/{session.username}"
+                t0 = time.perf_counter()
+                session.collections.get(coll_path)
+                benchmarks["ils_d"] = time.perf_counter() - t0
+
+                t1 = time.perf_counter()
+                session.query(Count(Zone.name)).one()
+                benchmarks["iquest"] = time.perf_counter() - t1
+
+            with self._lock:
+                self.server_info = svr_info
+                self.procs_by_type = procs_by_type
+                self.procs_by_user = procs_by_user
+                self.total_connections = float(total_conns)
+                self.active_users = float(len(procs_by_user))
+                self.distinct_origins = float(len(origins))
+                self.avg_duration_seconds = float(avg_duration)
+                self.benchmarks = benchmarks
+                self.has_data = True
+
+            self.scrape_success.set(1)
+            logger.debug(
+                "PRC refresh complete (version=%s, conns=%d, ils_d=%.3fs, iquest=%.3fs)",
+                svr_info["version"],
+                total_conns,
+                benchmarks.get("ils_d", 0.0),
+                benchmarks.get("iquest", 0.0),
+            )
+        except Exception:
+            self.scrape_success.set(0)
+            logger.exception("python-irodsclient refresh failed; serving last cached metrics")
+
+    def describe(self):
+        return []
+
+    def collect(self):
+        with self._lock:
+            if not self.has_data:
+                return
+            svr_info = dict(self.server_info) if self.server_info else None
+            procs_by_type = dict(self.procs_by_type)
+            procs_by_user = dict(self.procs_by_user)
+            total_conns = self.total_connections
+            active_users = self.active_users
+            distinct_origins = self.distinct_origins
+            avg_duration = self.avg_duration_seconds
+            benchmarks = dict(self.benchmarks)
+
+        if svr_info:
+            info_g = GaugeMetricFamily(
+                "irods_server_info",
+                "Basic iRODS server metadata from GET_MISC_SVR_INFO",
+                labels=["zone", "version", "host", "api_version"],
+            )
+            info_g.add_metric(
+                [
+                    svr_info["zone"],
+                    svr_info["version"],
+                    svr_info["host"],
+                    svr_info["api_version"],
+                ],
+                1.0,
+            )
+            yield info_g
+
+            if svr_info["boot_time"] > 0:
+                boot_g = GaugeMetricFamily(
+                    "irods_server_boot_time_seconds",
+                    "Unix timestamp when the iRODS server started",
+                )
+                boot_g.add_metric([], svr_info["boot_time"])
+                yield boot_g
+
+        by_type_g = GaugeMetricFamily(
+            "irods_client_processes",
+            "Active iRODS client processes grouped by client program name",
+            labels=["client_type"],
+        )
+        for ctype, count in procs_by_type.items():
+            by_type_g.add_metric([ctype], count)
+        yield by_type_g
+
+        by_user_g = GaugeMetricFamily(
+            "irods_client_processes_by_user",
+            "Active iRODS client processes grouped by user (hashed when anonymized)",
+            labels=["user"],
+        )
+        for uname, count in procs_by_user.items():
+            by_user_g.add_metric([uname], count)
+        yield by_user_g
+
+        total_g = GaugeMetricFamily(
+            "irods_client_connections_total",
+            "Total number of active iRODS client connections",
+        )
+        total_g.add_metric([], total_conns)
+        yield total_g
+
+        users_g = GaugeMetricFamily(
+            "irods_client_active_users",
+            "Number of distinct users with active iRODS client connections",
+        )
+        users_g.add_metric([], active_users)
+        yield users_g
+
+        origins_g = GaugeMetricFamily(
+            "irods_client_connection_origins",
+            "Number of distinct client origin addresses connected to iRODS",
+        )
+        origins_g.add_metric([], distinct_origins)
+        yield origins_g
+
+        dur_g = GaugeMetricFamily(
+            "irods_client_process_duration_seconds_avg",
+            "Average age in seconds of currently active iRODS client processes",
+        )
+        dur_g.add_metric([], avg_duration)
+        yield dur_g
+
+        bench_g = GaugeMetricFamily(
+            "irods_benchmark_duration_seconds",
+            "Response time in seconds for synthetic iRODS operations (ils_d, iquest)",
+            labels=["operation"],
+        )
+        for op, secs in benchmarks.items():
+            bench_g.add_metric([op], secs)
+        yield bench_g
+
+
+# ---------------------------------------------------------------------------
+# iRODS TCP Heartbeat Probe
 # ---------------------------------------------------------------------------
 
 class iRODSHeartbeatProbe:
@@ -356,7 +852,7 @@ def build_db_params(args):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Combined Prometheus exporter for iRODS ICAT and service heartbeat"
+        description="Prometheus exporter for iRODS (ICAT, delay queue, heartbeat, and PRC)"
     )
     parser.add_argument(
         "--port",
@@ -400,11 +896,16 @@ def parse_args():
         help="Socket timeout in seconds for heartbeat probe (default: 5.0)",
     )
 
-    # ICAT options
+    # ICAT PostgreSQL options
     parser.add_argument(
         "--disable-icat",
         action="store_true",
-        help="Disable ICAT PostgreSQL queries (useful on catalog consumer nodes)",
+        help="Disable all ICAT PostgreSQL queries (storage, users, and delay queue)",
+    )
+    parser.add_argument(
+        "--disable-delay-queue",
+        action="store_true",
+        help="Disable fast r_rule_exec delay queue collector",
     )
     parser.add_argument(
         "--icat-interval",
@@ -412,7 +913,13 @@ def parse_args():
         dest="icat_interval",
         type=int,
         default=int(os.getenv("ICAT_INTERVAL_SECONDS", "1000")),
-        help="Seconds between ICAT database refreshes (default: 1000)",
+        help="Seconds between ICAT storage/user refreshes (default: 1000)",
+    )
+    parser.add_argument(
+        "--delay-queue-interval",
+        type=int,
+        default=int(os.getenv("DELAY_QUEUE_INTERVAL_SECONDS", "30")),
+        help="Seconds between r_rule_exec delay queue refreshes (default: 30)",
     )
     parser.add_argument(
         "--db-name",
@@ -420,18 +927,65 @@ def parse_args():
         help="ICAT PostgreSQL database name (default: ICAT)",
     )
     parser.add_argument("--db-host", default=os.getenv("PGHOST"))
-    parser.add_argument("--db-port", type=int, default=int(os.getenv("PGPORT")) if os.getenv("PGPORT") else None)
+    parser.add_argument(
+        "--db-port",
+        type=int,
+        default=int(os.getenv("PGPORT")) if os.getenv("PGPORT") else None,
+    )
     parser.add_argument("--db-user", default=os.getenv("PGUSER"))
     parser.add_argument("--db-password", default=os.getenv("PGPASSWORD"))
+
+    # python-irodsclient options
+    parser.add_argument(
+        "--disable-prc",
+        action="store_true",
+        help="Disable python-irodsclient collector (server info, ips, benchmarks)",
+    )
+    parser.add_argument(
+        "--prc-interval",
+        type=int,
+        default=int(os.getenv("PRC_INTERVAL_SECONDS", "30")),
+        help="Seconds between python-irodsclient refreshes (default: 30)",
+    )
+    parser.add_argument(
+        "--prc-timeout",
+        type=float,
+        default=float(os.getenv("PRC_TIMEOUT_SECONDS", "15.0")),
+        help="Connection timeout in seconds for python-irodsclient (default: 15.0)",
+    )
+    parser.add_argument("--irods-env-file", default=os.getenv("IRODS_ENVIRONMENT_FILE"))
+    parser.add_argument("--irods-user", default=os.getenv("IRODS_USER"))
+    parser.add_argument("--irods-password", default=os.getenv("IRODS_PASSWORD"))
+    parser.add_argument("--irods-zone", default=os.getenv("IRODS_ZONE"))
+    parser.add_argument(
+        "--irods-benchmark-collection",
+        default=os.getenv("IRODS_BENCHMARK_COLLECTION"),
+        help="Collection path timed for ils_d benchmark (default: /<zone>/home/<user>)",
+    )
+    parser.add_argument(
+        "--no-anonymize-users",
+        action="store_true",
+        default=not env_bool("IRODS_ANONYMIZE_USERS", True),
+        help="Expose raw usernames instead of 8-char SHA-256 hashes in ips metrics",
+    )
+    parser.add_argument(
+        "--irods-ips-all",
+        action="store_true",
+        default=env_bool("IRODS_IPS_ALL", False),
+        help="Query ips processes across all servers in the zone (ALL_KW)",
+    )
+    parser.add_argument(
+        "--include-self-process",
+        action="store_true",
+        default=env_bool("IRODS_INCLUDE_SELF_PROCESS", False),
+        help="Include the exporter's own PRC connection in ips counts",
+    )
 
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-
-    if args.disable_icat and args.disable_heartbeat:
-        raise SystemExit("Error: cannot disable both ICAT and heartbeat checks.")
 
     if not args.expose_default_metrics:
         for collector in (
@@ -443,6 +997,13 @@ def main():
                 REGISTRY.unregister(collector)
             except KeyError:
                 pass
+
+    exporter_info = Gauge(
+        "irods_exporter_info",
+        "Version metadata for the running iRODS Prometheus exporter",
+        labelnames=["version"],
+    )
+    exporter_info.labels(version=EXPORTER_VERSION).set(1.0)
 
     stop_event = threading.Event()
 
@@ -474,7 +1035,9 @@ def main():
             raise SystemExit(
                 "Error: psycopg2 is required unless --disable-icat is specified."
             )
-        icat_collector = iRODSICATCollector(build_db_params(args))
+        db_params = build_db_params(args)
+
+        icat_collector = iRODSICATCollector(db_params)
         REGISTRY.register(icat_collector)
         threads.append(
             threading.Thread(
@@ -484,13 +1047,72 @@ def main():
             )
         )
 
+        if not args.disable_delay_queue:
+            dq_collector = iRODSDelayQueueCollector(db_params)
+            REGISTRY.register(dq_collector)
+            threads.append(
+                threading.Thread(
+                    target=run_periodic,
+                    args=(
+                        "delay_queue",
+                        dq_collector.refresh,
+                        args.delay_queue_interval,
+                        stop_event,
+                    ),
+                    daemon=True,
+                )
+            )
+
+    if not args.disable_prc:
+        has_prc_creds = bool(
+            args.irods_env_file
+            or (args.irods_user and args.irods_password and args.irods_zone)
+        )
+        if not has_prc_creds:
+            logger.warning(
+                "Skipping python-irodsclient collector: set IRODS_ENVIRONMENT_FILE "
+                "or IRODS_USER + IRODS_PASSWORD + IRODS_ZONE to enable it."
+            )
+        elif iRODSSession is None:
+            raise SystemExit(
+                "Error: python-irodsclient is required unless --disable-prc is specified."
+            )
+        else:
+            prc_collector = iRODSPRCCollector(
+                host=args.irods_host,
+                port=args.irods_port,
+                user=args.irods_user,
+                password=args.irods_password,
+                zone=args.irods_zone,
+                env_file=args.irods_env_file,
+                timeout=args.prc_timeout,
+                benchmark_collection=args.irods_benchmark_collection,
+                anonymize_users=not args.no_anonymize_users,
+                ips_all=args.irods_ips_all,
+                include_self=args.include_self_process,
+            )
+            REGISTRY.register(prc_collector)
+            threads.append(
+                threading.Thread(
+                    target=run_periodic,
+                    args=("prc", prc_collector.refresh, args.prc_interval, stop_event),
+                    daemon=True,
+                )
+            )
+
+    if not threads:
+        raise SystemExit("Error: no collectors enabled.")
+
     start_http_server(args.port)
-    logger.info("Prometheus exporter listening on port %d", args.port)
+    logger.info(
+        "iRODS Prometheus exporter v%s listening on port %d",
+        EXPORTER_VERSION,
+        args.port,
+    )
 
     for t in threads:
         t.start()
 
-    # Keep main thread alive until SIGINT/SIGTERM
     while not stop_event.is_set():
         stop_event.wait(1.0)
 
