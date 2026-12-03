@@ -12,6 +12,7 @@ import logging
 import os
 import signal
 import socket
+import ssl
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -44,7 +45,7 @@ except ImportError as exc:
     iRODSMessage = None
     Resource = None
 
-EXPORTER_VERSION = "0.3.1"
+EXPORTER_VERSION = "0.3.2"
 EXPORTER_APP_NAME = "irods-prometheus-exporter"
 
 # iRODS protocol API numbers
@@ -336,11 +337,11 @@ def query_delay_queue(cursor):
     SELECT COALESCE(NULLIF(TRIM(CAST(priority AS TEXT)), ''), 'default') AS priority,
            COUNT(*) AS total_rules,
            COUNT(*) FILTER (
-               WHERE TRIM(rule_exe_time) ~ '^[0-9]+$'
-                 AND CAST(TRIM(rule_exe_time) AS BIGINT) < EXTRACT(EPOCH FROM NOW())
+               WHERE TRIM(exe_time) ~ '^[0-9]+$'
+                 AND CAST(TRIM(exe_time) AS BIGINT) < EXTRACT(EPOCH FROM NOW())
            ) AS stale_rules,
            COUNT(*) FILTER (
-               WHERE COALESCE(TRIM(rule_exe_frequency), '') <> ''
+               WHERE COALESCE(TRIM(exe_frequency), '') <> ''
            ) AS repeating_rules
     FROM r_rule_exec
     GROUP BY 1
@@ -457,6 +458,32 @@ def _xml_text(root, tag, default=""):
     if elem is None or elem.text is None:
         return default
     return elem.text.strip()
+
+
+def build_ssl_context(ca_cert_file=None, verify_server="hostname"):
+    mode = (verify_server or "hostname").strip().lower()
+    if mode == "none":
+        ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    ctx = ssl.create_default_context(
+        purpose=ssl.Purpose.SERVER_AUTH,
+        cafile=ca_cert_file or None,
+    )
+    if mode == "cert":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    elif mode == "hostname":
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    else:
+        raise ValueError(
+            f"Unsupported ssl_verify_server mode {verify_server!r}; "
+            "expected 'hostname', 'cert', or 'none'."
+        )
+    return ctx
 
 
 def fetch_misc_svr_info(session):
@@ -582,6 +609,15 @@ class iRODSPRCCollector:
         password=None,
         zone=None,
         env_file=None,
+        auth_scheme=None,
+        client_server_negotiation=None,
+        client_server_policy=None,
+        encryption_algorithm="AES-256-CBC",
+        encryption_key_size=32,
+        encryption_salt_size=8,
+        encryption_num_hash_rounds=16,
+        ssl_ca_cert_file=None,
+        ssl_verify_server="hostname",
         timeout=15.0,
         benchmark_collection=None,
         anonymize_users=True,
@@ -594,6 +630,15 @@ class iRODSPRCCollector:
         self.password = password
         self.zone = zone
         self.env_file = env_file
+        self.auth_scheme = auth_scheme
+        self.client_server_negotiation = client_server_negotiation
+        self.client_server_policy = client_server_policy
+        self.encryption_algorithm = encryption_algorithm
+        self.encryption_key_size = encryption_key_size
+        self.encryption_salt_size = encryption_salt_size
+        self.encryption_num_hash_rounds = encryption_num_hash_rounds
+        self.ssl_ca_cert_file = ssl_ca_cert_file
+        self.ssl_verify_server = ssl_verify_server
         self.timeout = timeout
         self.benchmark_collection = benchmark_collection
         self.anonymize_users = anonymize_users
@@ -616,20 +661,52 @@ class iRODSPRCCollector:
             "Whether the last python-irodsclient refresh succeeded (1) or failed (0)",
         )
 
+    def _build_session_kwargs(self):
+        kwargs = {"application_name": EXPORTER_APP_NAME}
+        if self.auth_scheme:
+            kwargs["authentication_scheme"] = self.auth_scheme
+
+        use_tls = bool(
+            self.client_server_negotiation
+            or self.client_server_policy
+            or self.ssl_ca_cert_file
+        )
+        if use_tls:
+            kwargs["client_server_negotiation"] = (
+                self.client_server_negotiation or "request_server_negotiation"
+            )
+            kwargs["client_server_policy"] = (
+                self.client_server_policy or "CS_NEG_REQUIRE"
+            )
+            kwargs["encryption_algorithm"] = self.encryption_algorithm
+            kwargs["encryption_key_size"] = self.encryption_key_size
+            kwargs["encryption_salt_size"] = self.encryption_salt_size
+            kwargs["encryption_num_hash_rounds"] = self.encryption_num_hash_rounds
+            kwargs["ssl_context"] = build_ssl_context(
+                ca_cert_file=self.ssl_ca_cert_file,
+                verify_server=self.ssl_verify_server,
+            )
+
+        return kwargs
+
     def _open_session(self):
         if self.env_file:
-            sess = iRODSSession(
-                irods_env_file=self.env_file,
-                application_name=EXPORTER_APP_NAME,
-            )
+            kwargs = {"application_name": EXPORTER_APP_NAME}
+            if self.ssl_ca_cert_file or self.ssl_verify_server != "hostname":
+                kwargs["ssl_context"] = build_ssl_context(
+                    ca_cert_file=self.ssl_ca_cert_file,
+                    verify_server=self.ssl_verify_server,
+                )
+            sess = iRODSSession(irods_env_file=self.env_file, **kwargs)
         else:
+            kwargs = self._build_session_kwargs()
             sess = iRODSSession(
                 host=self.host,
                 port=self.port,
                 user=self.user,
                 password=self.password,
                 zone=self.zone,
-                application_name=EXPORTER_APP_NAME,
+                **kwargs,
             )
         sess.connection_timeout = self.timeout
         return sess
@@ -983,6 +1060,55 @@ def parse_args():
     parser.add_argument("--irods-password", default=os.getenv("IRODS_PASSWORD"))
     parser.add_argument("--irods-zone", default=os.getenv("IRODS_ZONE"))
     parser.add_argument(
+        "--irods-auth-scheme",
+        default=os.getenv("IRODS_AUTHENTICATION_SCHEME"),
+        help="iRODS authentication scheme (e.g., native, pam_password)",
+    )
+    parser.add_argument(
+        "--irods-client-server-negotiation",
+        default=os.getenv("IRODS_CLIENT_SERVER_NEGOTIATION"),
+        help="Set to request_server_negotiation when iRODS uses SSL/TLS negotiation",
+    )
+    parser.add_argument(
+        "--irods-client-server-policy",
+        default=os.getenv("IRODS_CLIENT_SERVER_POLICY"),
+        help="SSL negotiation policy (e.g., CS_NEG_REQUIRE, CS_NEG_DONT_CARE, CS_NEG_REFUSE)",
+    )
+    parser.add_argument(
+        "--irods-encryption-algorithm",
+        default=os.getenv("IRODS_ENCRYPTION_ALGORITHM", "AES-256-CBC"),
+        help="iRODS TLS encryption algorithm (default: AES-256-CBC)",
+    )
+    parser.add_argument(
+        "--irods-encryption-key-size",
+        type=int,
+        default=int(os.getenv("IRODS_ENCRYPTION_KEY_SIZE", "32")),
+        help="iRODS TLS encryption key size (default: 32)",
+    )
+    parser.add_argument(
+        "--irods-encryption-salt-size",
+        type=int,
+        default=int(os.getenv("IRODS_ENCRYPTION_SALT_SIZE", "8")),
+        help="iRODS TLS encryption salt size (default: 8)",
+    )
+    parser.add_argument(
+        "--irods-encryption-num-hash-rounds",
+        type=int,
+        default=int(os.getenv("IRODS_ENCRYPTION_NUM_HASH_ROUNDS", "16")),
+        help="iRODS TLS encryption hash rounds (default: 16)",
+    )
+    parser.add_argument(
+        "--irods-ssl-ca-cert-file",
+        default=os.getenv("IRODS_SSL_CA_CERT_FILE"),
+        help="Path to CA certificate bundle inside container for iRODS TLS",
+    )
+    parser.add_argument(
+        "--irods-ssl-verify-server",
+        choices=("hostname", "cert", "none"),
+        default=os.getenv("IRODS_SSL_VERIFY_SERVER", "hostname").lower(),
+        help="TLS server certificate verification mode: hostname, cert, or none (default: hostname)",
+    )
+    parser.add_argument(
         "--irods-benchmark-collection",
         default=os.getenv("IRODS_BENCHMARK_COLLECTION"),
         help="Collection path timed for ils_d benchmark (default: /<zone>/home/<user>)",
@@ -1111,6 +1237,15 @@ def main():
                 password=args.irods_password,
                 zone=args.irods_zone,
                 env_file=args.irods_env_file,
+                auth_scheme=args.irods_auth_scheme,
+                client_server_negotiation=args.irods_client_server_negotiation,
+                client_server_policy=args.irods_client_server_policy,
+                encryption_algorithm=args.irods_encryption_algorithm,
+                encryption_key_size=args.irods_encryption_key_size,
+                encryption_salt_size=args.irods_encryption_salt_size,
+                encryption_num_hash_rounds=args.irods_encryption_num_hash_rounds,
+                ssl_ca_cert_file=args.irods_ssl_ca_cert_file,
+                ssl_verify_server=args.irods_ssl_verify_server,
                 timeout=args.prc_timeout,
                 benchmark_collection=args.irods_benchmark_collection,
                 anonymize_users=not args.no_anonymize_users,
@@ -1145,3 +1280,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
